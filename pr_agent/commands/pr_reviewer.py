@@ -30,6 +30,7 @@ from pr_agent.algo.comment_identity import (
     render_hidden_marker,
 )
 from pr_agent.algo.deterministic_risk import build_risk_checks
+from pr_agent.algo.ensemble import ReviewEnsemble, resolve_ensemble_config
 from pr_agent.algo.findings import Finding
 from pr_agent.algo.git_patch_processing import quote_diff_filename, split_diff_lines
 from pr_agent.algo.i18n import t
@@ -342,6 +343,7 @@ class PRReviewer:
 
     # State of the chunked flow, rebound by _prepare_chunked_prediction. Class-level immutable
     # defaults, so the single-call flow carries no bookkeeping.
+    _ensemble: ReviewEnsemble | None = None
     prediction_data = None  # merged review dict; None means "parse self.prediction instead"
     review_chunk_count = 1
     review_failed_chunk_count = 0
@@ -463,6 +465,7 @@ class PRReviewer:
             ),
             "related_tickets": get_settings().get('related_tickets', []),
             "related_tickets_omitted": 0,
+            "ensemble_reviews": "",
             'duplicate_prompt_examples': get_settings().config.get('duplicate_prompt_examples', False),
             "date": datetime.datetime.now().strftime('%Y-%m-%d'),
         }
@@ -836,6 +839,7 @@ class PRReviewer:
 
     async def _run_review(self) -> None:
         init_run_details()
+        self._ensemble = None
         self.remaining_files_list = []
         self.partial_files_list = []
         for name in ("_chunked_patches_diff_list", "_chunked_remaining_files_list", "_chunked_partial_files_list",
@@ -927,14 +931,23 @@ class PRReviewer:
             # Do not retain uncached providers' prefetched contents during prediction.
             del diff_files
             self._raw_prompt_vars = copy.deepcopy(self.vars)
+            self._ensemble = resolve_ensemble_config("pr_reviewer")
             try:
-                await retry_with_fallback_models(self._prepare_prediction, model_type=ModelType.REGULAR,
-                                                 git_provider=self.git_provider)
+                if self._ensemble:
+                    await self._prepare_prediction(self._ensemble.models[0])
+                else:
+                    await retry_with_fallback_models(self._prepare_prediction, model_type=ModelType.REGULAR,
+                                                     git_provider=self.git_provider)
             except Exception as error:
                 if not self._merge_cached_review_chunks():
                     raise
                 partial_review_error = error
-                get_logger().warning("Fallback models exhausted; publishing successful review chunks")
+                get_logger().warning("Publishing only successful review chunks")
+            finally:
+                if self._ensemble:
+                    self._ensemble.record_participation()
+            if self._ensemble and self._ensemble.degraded and partial_review_error is None:
+                partial_review_error = FallbackEligibleError("Incomplete review ensemble")
             if not self.prediction:
                 return None
 
@@ -955,6 +968,7 @@ class PRReviewer:
                 self._should_publish_review_no_suggestions(pr_review)
                 or state_changed
                 or state_blocked
+                or (self._ensemble and self._ensemble.degraded)
                 or self.review_failed_chunk_count > 0
                 or (
                     get_settings().pr_reviewer.enable_review_coverage_footer
@@ -1498,6 +1512,7 @@ class PRReviewer:
             # A merged result with failed chunks is still partial, even when chunking left
             # no additional token-budget files to report.
             and not bool(self.review_failed_chunk_count)
+            and (not self._ensemble or self._ensemble.allows_resolution(max_findings))
             and not bool(incomplete_files)
             and parsed.valid
             and current_findings is not None
@@ -1561,34 +1576,31 @@ class PRReviewer:
         self.partial_files_list = []
         raw_prompt_vars = getattr(self, "_raw_prompt_vars", getattr(self, "vars", None))
         ai_handler = getattr(self, "ai_handler", None)
-        await prepare_model_token_limits(ai_handler, model)
-        output_token_reserve = getattr(
-            ai_handler, "get_output_token_reserve", None
-        )
-        if raw_prompt_vars is not None:
-            try:
-                self.vars, self.token_handler = fit_related_tickets_to_prompt_budget(
-                    self.git_provider.pr,
-                    raw_prompt_vars,
-                    get_settings().pr_review_prompt.system,
-                    get_settings().pr_review_prompt.user,
-                    model,
-                    ai_handler=ai_handler,
-                    output_token_reserve=output_token_reserve,
+        output_token_reserve = getattr(ai_handler, "get_output_token_reserve", None)
+
+        def fit_prompt(candidate):
+            prompt = get_settings().pr_review_prompt
+
+            def fit(variables):
+                return fit_related_tickets_to_prompt_budget(
+                    self.git_provider.pr, variables, prompt.system, prompt.user, candidate,
+                    ai_handler=ai_handler, output_token_reserve=output_token_reserve,
                 )
+
+            try:
+                return fit(raw_prompt_vars)
             except FallbackEligibleError:
                 if not raw_prompt_vars.get("previous_findings"):
                     raise
-                get_logger().warning(f"Earlier findings do not fit the prompt budget for {model}, omitting them")
-                self.vars, self.token_handler = fit_related_tickets_to_prompt_budget(
-                    self.git_provider.pr,
-                    dict(raw_prompt_vars, previous_findings=""),
-                    get_settings().pr_review_prompt.system,
-                    get_settings().pr_review_prompt.user,
-                    model,
-                    ai_handler=ai_handler,
-                    output_token_reserve=output_token_reserve,
-                )
+                get_logger().warning(f"Earlier findings do not fit the prompt budget for {candidate}, omitting them")
+                return fit(dict(raw_prompt_vars, previous_findings=""))
+
+        if self._ensemble:
+            model, self.vars, self.token_handler = await self._ensemble.prepare(ai_handler, fit_prompt)
+        else:
+            await prepare_model_token_limits(ai_handler, model)
+            if raw_prompt_vars is not None:
+                self.vars, self.token_handler = fit_prompt(model)
         chunking_enabled = get_settings().pr_reviewer.get("enable_large_pr_chunking", False)
         diff_kwargs = {
             "add_line_numbers_to_hunks": True,
@@ -1639,8 +1651,10 @@ class PRReviewer:
         if self.patches_diff:
             get_logger().debug("PR diff", diff=self.patches_diff)
             prediction = await self._get_prediction(model)
-            self._load_valid_review_yaml(prediction)
+            data = self._load_valid_review_yaml(prediction)
             self.prediction = prediction
+            if self._ensemble:
+                self._merge_review_outputs([data])
         elif not self.partial_files_list and not set(self.remaining_files_list).difference(deleted_files):
             # Filtered files and deletion-only notices provide no source to review.
             # Skip the model chain, but retain fallback for omitted source changes.
@@ -1742,8 +1756,13 @@ class PRReviewer:
         remaining = set(self._chunked_remaining_files_list)
         deleted_notices = [name for name in deleted_files if name in remaining]
 
+        if self._ensemble:
+            self._ensemble.members = {index: [] for index in pending_indices}
+
         async def _run_chunk(index: int):
             prompt = self._append_review_file_notices(model, patches_diff_list[index], deleted_files=deleted_notices)
+            if self._ensemble:
+                return await self._get_prediction(model, prompt, chunk_index=index)
             return await self._get_prediction(model, prompt)
         # A fallback model starts a new batch, so clear the previous attempt's line first.
         # Otherwise it stays on screen at "N of N" and the new attempt's first chunk rewinds
@@ -1941,11 +1960,26 @@ class PRReviewer:
         # Filter before merge_review_chunks cuts to num_max_findings, so low-confidence findings cannot
         # take the place of a confident one from another chunk. Cached chunks stay raw (a fallback attempt
         # reuses them), so filter copies and recount on every merge.
-        self.low_confidence_filtered_count = 0
-        chunk_outputs = [copy.deepcopy(chunk_results[index][1]) for index in indices]
-        for chunk_output in chunk_outputs:
-            self._filter_low_confidence_findings(chunk_output)
         self.prediction = "\n".join(raw_predictions)
+        self._merge_review_outputs([copy.deepcopy(chunk_results[index][1]) for index in indices])
+        self.review_chunk_count = len(self._chunked_patches_diff_list)
+        self.review_failed_chunk_count = self.review_chunk_count - len(chunk_results)
+        self.remaining_files_list = self._chunked_remaining_files_list
+        self.partial_files_list = self._chunked_partial_files_list
+        models = list(dict.fromkeys(chunk_results[index][2] for index in indices))
+        details = get_run_details()
+        if details is not None and not self._ensemble:
+            details.models_used = models
+            for model in models:
+                record_model_used(model, is_fallback=model != self._chunked_primary_model)
+        return True
+
+    def _merge_review_outputs(self, chunk_outputs: list[dict]) -> None:
+        self.low_confidence_filtered_count = 0
+        for output in chunk_outputs:
+            self._filter_low_confidence_findings(output)
+            if self._ensemble:
+                output["review"]["key_issues_to_review"] = all_key_issues([output])
         try:
             max_findings = int(get_settings().pr_reviewer.num_max_findings)
         except (TypeError, ValueError):
@@ -1956,19 +1990,14 @@ class PRReviewer:
         self.review_all_issues = all_key_issues(chunk_outputs)
         self.review_chunk_hit_limit = (
             None if max_findings is None else chunk_hit_findings_limit(chunk_outputs, max_findings))
-        self.review_chunk_count = len(self._chunked_patches_diff_list)
-        self.review_failed_chunk_count = self.review_chunk_count - len(chunk_results)
-        self.remaining_files_list = self._chunked_remaining_files_list
-        self.partial_files_list = self._chunked_partial_files_list
-        models = list(dict.fromkeys(chunk_results[index][2] for index in indices))
-        details = get_run_details()
-        if details is not None:
-            details.models_used = models
-            for model in models:
-                record_model_used(model, is_fallback=model != self._chunked_primary_model)
-        return True
 
-    async def _get_prediction(self, model: str, patches_diff: str | None = None) -> str:
+    def _parse_ensemble_review(self, raw: str) -> dict:
+        data = self._load_valid_review_yaml(raw)
+        if not self._validate_review_schema(data):
+            raise FallbackEligibleError("Invalid ensemble review schema")
+        return data
+
+    async def _get_prediction(self, model: str, patches_diff: str | None = None, *, chunk_index: int = 0) -> str:
         """
         Generate an AI prediction for the pull request review.
 
@@ -1982,6 +2011,9 @@ class PRReviewer:
         """
         variables = copy.deepcopy(self.vars)
         patches_diff = self.patches_diff if patches_diff is None else patches_diff
+        if self._ensemble:
+            return await self._ensemble.predict(chunk_index, patches_diff, variables, self.ai_handler,
+                                                self._parse_ensemble_review)
         budget = self._review_attempt_budget(model)
         fitted = budget.fit_prompt_variable(
             variables,
@@ -2214,6 +2246,10 @@ class PRReviewer:
                 model_risk_level=data["review"].get("risk_level"),
                 risk_checks=risk_checks,
             )
+            if self._ensemble and self._ensemble.degraded and verdict["recommendation"] == "no_concerns_found":
+                verdict["recommendation"] = "needs_review"
+                verdict["checks"].append({"name": "Complete ensemble", "passed": False,
+                                          "detail": "Not all chunks received a consolidated review"})
             self._merge_recommendation_status = verdict["recommendation"]
             data["review"] = _with_merge_verdict(data["review"], verdict)
         _write_action_output()
@@ -2241,6 +2277,8 @@ class PRReviewer:
                 "files_not_reviewed": list(self.remaining_files_list or []),
                 "files_partially_reviewed": list(self.partial_files_list or []),
             }
+            if self._ensemble:
+                structured_data["ensemble"] = self._ensemble.report()
             self._structured_review_data = structured_data
             if self._prepare_cancelled():
                 return ""
@@ -2296,7 +2334,8 @@ class PRReviewer:
             lifecycle_summary = render_lifecycle_summary(
                 self._review_finding_previous_state, self._review_state_result
             )
-        under_heading = "\n\n".join(part for part in (self.alias_notice, lifecycle_summary) if part)
+        ensemble_summary = self._ensemble.summary() if self._ensemble else ""
+        under_heading = "\n\n".join(part for part in (self.alias_notice, ensemble_summary, lifecycle_summary) if part)
         if under_heading:
             summary_block = f"\n\n{under_heading}\n\n"
             heading, _, rest = (markdown_text or "").partition("\n")
@@ -2396,6 +2435,8 @@ class PRReviewer:
                     complete_data, self.git_provider.is_supported("gfm_markdown"),
                     incremental_review_markdown_text, git_provider=self.git_provider,
                     files=self.git_provider.get_diff_files(), commit_review=commit_review_markdown_text)
+                if ensemble_summary:
+                    sink_markdown += f"\n\n{ensemble_summary}"
             if self._prepare_cancelled():
                 return ""
             self._pending_sink_output = ("review", complete_data.get('review', {}), sink_markdown)

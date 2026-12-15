@@ -89,6 +89,7 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     # Verdict bounds and sensitive-path patterns must come from host configuration: repo files
     # must not weaken the checks that gate a no_concerns_found recommendation.
     "pr_reviewer": frozenset({
+        "ensemble_models", "ensemble_consolidator_model",
         "extra_risky_shapes", "max_changed_lines", "publish_error_details", "require_artifact_findings",
         "sensitive_paths", "structural_reach_input_file",
     }),
@@ -141,6 +142,8 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
         "description_issue_regex",
         "enable_auto_approval",
         "enable_custom_labels",
+        "ensemble_models",
+        "ensemble_consolidator_model",
         "is_auto_command",
         "global_settings_repo",
         "use_group_settings_file",
