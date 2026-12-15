@@ -168,6 +168,57 @@ async def test_one_valid_member_forces_visible_warning_even_when_quiet(setup_rev
     assert provider.publish_structured_review.call_args.args[0]["ensemble"]["consolidated_chunks"] == 0
 
 
+@pytest.mark.parametrize("member_style, selected_style", [("|-", "|"), ("|", "|-")])
+async def test_consolidation_keeps_member_prose_across_yaml_line_endings(setup_review, member_style, selected_style):
+    settings, provider = setup_review
+    settings.set("config.propagate_command_errors", False)
+    command = reviewer()
+
+    def answer(style):
+        return f"""review:
+  key_issues_to_review:
+    - relevant_file: app.py
+      start_line: 1
+      end_line: 1
+      issue_header: {style}
+        A
+      issue_content: {style}
+        Trigger for A
+  security_concerns: 'No'
+"""
+
+    member = answer(member_style)
+    command.ai_handler.chat_completion.side_effect = [
+        (review(), "stop"), (member, "stop"), (answer(selected_style), "stop"),
+    ]
+    await command.run()
+    result = provider.publish_structured_review.call_args.args[0]
+    assert result["ensemble"]["consolidated_chunks"] == 1 and not command._review_degraded
+    assert result["review"]["key_issues_to_review"] == yaml.safe_load(member)["review"]["key_issues_to_review"]
+
+
+@pytest.mark.parametrize("change", [
+    {"issue_content": "Different trigger"}, {"issue_header": "a"}, {"issue_content": "Trigger  for A"},
+    {"issue_content": "Trigger for A\n\n"}, {"relevant_file": "app.py\n"}, {"start_line": 2, "end_line": 2},
+    {"confidence": 9}, {"existing_code": "x = 2\n"}, {"improved_code": "x = 3\n"},
+])
+async def test_consolidation_rejects_changed_finding_fields(setup_review, change):
+    settings, provider = setup_review
+    settings.set("config.propagate_command_errors", False)
+    command = reviewer()
+    member = yaml.safe_load(review("A"))
+    member["review"]["key_issues_to_review"][0].update(existing_code="x = 2", improved_code="x = 3")
+    selected = deepcopy(member)
+    selected["review"]["key_issues_to_review"][0].update(change)
+    command.ai_handler.chat_completion.side_effect = [
+        (yaml.safe_dump(member), "stop"), (review("B"), "stop"), (yaml.safe_dump(selected), "stop"),
+    ]
+    await command.run()
+    assert command._review_degraded and "Incomplete ensemble" in provider.publish_comment.call_args.args[0]
+    assert command.review_all_issues[0] == member["review"]["key_issues_to_review"][0]
+    assert [issue["issue_header"] for issue in command.review_all_issues] == ["A", "B"]
+
+
 @pytest.mark.parametrize("bad", [TimeoutError(), ("", "stop"), (review("invented"), "stop")])
 async def test_consolidation_failure_merges_valid_members_without_losing_identity(setup_review, bad):
     settings, provider = setup_review
