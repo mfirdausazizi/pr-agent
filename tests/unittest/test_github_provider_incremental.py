@@ -6,6 +6,7 @@ from urllib.parse import parse_qsl, urlsplit
 import pytest
 from github.Commit import Commit
 
+from pr_agent.algo.review_finding_state import append_review_state, parse_review_state
 from pr_agent.git_providers.git_provider import IncrementalPR
 from pr_agent.git_providers.github_provider import GithubProvider
 
@@ -79,6 +80,7 @@ def test_complete_commit_list_keeps_incremental_review(commit_count, cached):
     changed_file = SimpleNamespace(filename="new.py")
     commits[-1].get_files.return_value = [changed_file]
     provider = _make_provider(commits)
+    provider.git_files = [changed_file]
     if not cached:
         provider.pr_commits = None
     incremental = IncrementalPR(True)
@@ -91,6 +93,59 @@ def test_complete_commit_list_keeps_incremental_review(commit_count, cached):
     assert provider.pr.get_commits.call_count == (0 if cached else 1)
 
 
+def test_incremental_scope_excludes_commit_only_paths_and_tracks_current_pr_names():
+    reviewed = _commit("reviewed", datetime(2026, 1, 1))
+    pushed = _commit("pushed", datetime(2026, 1, 4))
+    current = SimpleNamespace(filename="current.py", previous_filename="old.py")
+    modified = SimpleNamespace(filename="modified.py")
+    pushed.get_files.return_value = [
+        modified, SimpleNamespace(filename="old.py"),
+        SimpleNamespace(filename="unrelated.py", previous_filename="unrelated-old.py"),
+    ]
+    provider = _make_provider([reviewed, pushed])
+    provider.git_files = [current, modified, SimpleNamespace(filename="already-reviewed.py")]
+
+    provider.get_incremental_commits(IncrementalPR(True))
+
+    assert provider.incremental.is_incremental
+    assert provider.unreviewed_files_map == {"current.py": current, "modified.py": modified}
+    assert "unrelated-old.py" not in provider.unreviewed_rename_sources
+
+
+@pytest.mark.parametrize("has_push", [False, True], ids=["no-new-commits", "reverted-path"])
+async def test_empty_incremental_scope_reports_skip_without_reviewing_the_full_pr(monkeypatch, has_push):
+    from pr_agent.commands.pr_reviewer import PRReviewer
+    from pr_agent.config_loader import get_settings
+
+    reviewed = _commit("reviewed", datetime(2026, 1, 1))
+    pushed = _commit("pushed", datetime(2026, 1, 4))
+    pushed.get_files.return_value = [SimpleNamespace(filename="reverted.py")]
+    provider = _make_provider([reviewed, pushed] if has_push else [reviewed])
+    provider.git_files = [SimpleNamespace(filename="already-reviewed.py")]
+    provider.previous_review.html_url = "https://example.org/pr/1#review"
+    provider.publish_comment = Mock()
+    provider.get_diff_files = Mock(side_effect=AssertionError("unexpected diff"))
+    provider.get_incremental_commits(IncrementalPR(True))
+    assert provider.unreviewed_files_map == {}
+
+    reviewer = PRReviewer.__new__(PRReviewer)
+    reviewer.git_provider = provider
+    reviewer.pr_url = "https://example.org/pr/1"
+    reviewer.incremental = provider.incremental
+    settings = get_settings()
+    monkeypatch.setitem(settings.config, "publish_output", True)
+    monkeypatch.setitem(settings.config, "propagate_command_errors", True)
+    monkeypatch.setitem(settings.pr_reviewer, "minimal_commits_for_incremental_review", 0)
+    monkeypatch.setitem(settings.pr_reviewer, "require_all_thresholds_for_incremental_review", False)
+
+    await reviewer.run()
+
+    provider.get_diff_files.assert_not_called()
+    provider.publish_comment.assert_called_once_with(
+        "Incremental Review Skipped\nNo files were changed since the [previous PR Review](https://example.org/pr/1#review)"
+    )
+
+
 def test_rebased_commit_is_detected_as_new():
     # A force-push rewrites the commit after the review, but git preserves the author date.
     commit = _commit("rebased", author_date=datetime(2026, 1, 2), committer_date=datetime(2026, 1, 5))
@@ -98,6 +153,42 @@ def test_rebased_commit_is_detected_as_new():
 
     assert provider.get_commit_range() == [commit]
     assert provider.incremental.first_new_commit is commit
+
+
+@pytest.mark.parametrize("kind", ["full", "incremental"])
+def test_push_during_review_is_not_lost_to_the_comment_timestamp(kind):
+    reviewed = _commit("a" * 40, datetime(2026, 1, 1))
+    pushed = _commit("b" * 40, datetime(2026, 1, 2))
+    provider = _make_provider([reviewed])
+    provider.max_comment_chars = 65000
+    body = f"## Guide\n\n<!-- pr-agent:review:{kind} -->\n\nNo major issues detected"
+    state = {"schema_version": 1, "findings": [], "last_run": {"head_sha": reviewed.sha}}
+    if kind == "full":
+        body = append_review_state(body, state)
+    comment = provider._publishable_comment(body)
+    if kind == "full":
+        assert parse_review_state(comment).state == state
+    assert provider._publishable_comment("Ordinary comment") == "Ordinary comment"
+
+    # The second commit landed before the first review was posted.
+    following = _make_provider([reviewed, pushed])
+    following.previous_review.body = comment
+    assert following.get_commit_range() == [pushed]
+    assert following.incremental.last_seen_commit is reviewed
+    assert following.incremental.first_new_commit is pushed
+
+
+@pytest.mark.parametrize(("head", "expected"), [("a", ["b", "c"]), ("c", []), ("f", ["c"])])
+def test_fork_review_anchor_falls_back_to_commit_time_only_if_head_is_gone(head, expected):
+    reviewed = _commit("a" * 40, datetime(2026, 1, 1))
+    rapid = _commit("b" * 40, datetime(2026, 1, 2))
+    rebased = _commit("c" * 40, datetime(2026, 1, 2), datetime(2026, 1, 4))
+    provider = _make_provider([reviewed, rapid, rebased])
+    provider.previous_review.body = (
+        f'## PR Reviewer Guide\n\n<!-- pr-agent-review-metadata:{{"reviewed_head_sha":"{head * 40}"}}-->'
+    )
+
+    assert [commit.sha for commit in provider.get_commit_range()] == [letter * 40 for letter in expected]
 
 
 def test_commit_older_than_review_is_not_new():
@@ -161,6 +252,7 @@ def test_incremental_commit_files_keep_300_item_pages():
         "parents": [{"sha": "reviewed"}],
     }, completed=False)
     provider = _make_provider([commit])
+    provider.git_files = [SimpleNamespace(filename=file["filename"]) for file in all_files]
     provider.incremental.last_seen_commit = SimpleNamespace(sha="reviewed")
     provider.get_previous_review = lambda **kwargs: provider.previous_review
     provider.get_commit_range = lambda: [commit]

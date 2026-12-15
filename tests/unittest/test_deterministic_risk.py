@@ -735,6 +735,7 @@ def test_github_get_incremental_commits_preserves_overwritten_rename_sources():
         get_files=lambda **_: [SimpleNamespace(filename="config/sample.txt", previous_filename=None)],
     )
     provider.pr = SimpleNamespace(commits=2, head=SimpleNamespace(sha="c2"))
+    provider.git_files = [SimpleNamespace(filename="config/sample.txt", previous_filename="Dockerfile")]
     provider._get_repo = lambda: SimpleNamespace(default_branch="main")
     provider.pr_commits = [commit_rename, commit_modify]
     provider.get_previous_review = MagicMock(return_value=MagicMock())

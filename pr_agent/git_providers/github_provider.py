@@ -28,6 +28,7 @@ from pr_agent.agent.request_policy import policy_metadata, policy_value
 
 from ..algo.comment_identity import (
     PRApprovalIdentity,
+    PRReviewIdentity,
     comment_matches_any_identity,
     comment_matches_identity,
     get_pr_review_comment_identifiers,
@@ -89,6 +90,8 @@ MAX_PR_TITLE_GITHUB_LENGTH = 256
 # already retries every request.
 _PR_LOOKUP_RETRY_DELAYS = (1, 2, 4)
 _pr_lookup_sleep = time.sleep
+_REVIEW_HEAD_MARKER = '<!-- pr-agent-review-metadata:{"reviewed_head_sha":"%s"}-->'
+_REVIEW_HEAD_RE = re.compile(re.escape(_REVIEW_HEAD_MARKER) % r"([0-9a-f]{40})")
 
 
 def _graphql_error_types(response) -> list:
@@ -448,8 +451,8 @@ class GithubProvider(GitProvider):
                 )
                 self.incremental.is_incremental = False
                 return
-            # Get all files changed during the commit range
-
+            # Rebased or reverted commits can include paths absent from the current PR.
+            pr_paths = None
             for commit in self.incremental.commits_range:
                 raw_data = getattr(commit, "_rawData", None)
                 parents = raw_data.get("parents") if isinstance(raw_data, dict) else None
@@ -462,11 +465,21 @@ class GithubProvider(GitProvider):
                 if is_merge_commit:
                     get_logger().info(f"Skipping merge commit {commit.commit.message}")
                     continue
+                if pr_paths is None:
+                    pr_files = self._get_complete_files()
+                    pr_paths = {file.filename: file for file in pr_files}
+                    for file in pr_files:
+                        if previous := getattr(file, "previous_filename", None):
+                            pr_paths.setdefault(previous, file)
                 for file in commit.get_files(commit_files_per_page=300):
                     prev = getattr(file, "previous_filename", None)
+                    current = pr_paths.get(file.filename) or pr_paths.get(prev)
+                    if current is None:
+                        continue
                     if prev and prev not in self.unreviewed_rename_sources:
                         self.unreviewed_rename_sources.append(prev)
-                    self.unreviewed_files_map[file.filename] = file
+                    # Keep commit-relative rename information for reconstruction against the last reviewed head.
+                    self.unreviewed_files_map[current.filename] = file if current.filename == file.filename else current
         else:
             get_logger().info("No previous review found, will review the entire PR")
             self.incremental.is_incremental = False
@@ -479,6 +492,17 @@ class GithubProvider(GitProvider):
         return committer_date or commit.commit.author.date
 
     def get_commit_range(self):
+        # A push can land while the previous review is running, before its comment timestamp.
+        body, _ = split_review_state_marker(getattr(self.previous_review, "body", ""))
+        anchor = _REVIEW_HEAD_RE.fullmatch(body.rstrip().rpartition("\n")[2])
+        if anchor:
+            for index, commit in enumerate(self.pr_commits):
+                if commit.sha == anchor[1]:
+                    self.incremental.last_seen_commit = commit
+                    remaining = self.pr_commits[index + 1:]
+                    self.incremental.first_new_commit = remaining[0] if remaining else None
+                    return remaining
+
         last_review_time = self.previous_review.created_at
         first_new_commit_index = None
         for index in range(len(self.pr_commits) - 1, -1, -1):
@@ -1487,6 +1511,12 @@ class GithubProvider(GitProvider):
     def _publishable_comment(self, body: str) -> str:
         text, marker = split_review_state_marker(body)
         text = neutralize_github_mentions(text)
+        if comment_matches_any_identity(text, PRReviewIdentity) and not getattr(self.incremental, "head_sha", None):
+            head = self.get_pr_head_sha()
+            if re.fullmatch("[0-9a-f]{40}", head):
+                anchor = "\n\n" + _REVIEW_HEAD_MARKER % head
+                if len(text) + len(anchor) + len(marker) + 3 <= self.max_comment_chars:
+                    text += anchor
         if not marker:
             return self.limit_output_characters(text, self.max_comment_chars)
         # the state marker is hidden and must stay byte for byte, or the next run sees changed findings

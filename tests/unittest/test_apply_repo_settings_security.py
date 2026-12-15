@@ -13,6 +13,7 @@ These tests verify:
 """
 
 import copy
+import errno
 import json
 import os
 import tempfile
@@ -518,48 +519,47 @@ def test_forbidden_directive_publishes_one_local_error(monkeypatch, settings_sna
     assert ".pr_agent.toml" in error_text
 
 
-def test_temp_file_is_removed_after_successful_apply(monkeypatch, tmp_path, settings_snapshot):
+@pytest.fixture
+def settings_temp_file(monkeypatch, tmp_path):
+    known_path = tmp_path / "repo_settings.toml"
+    descriptors = []
+
+    def fake_mkstemp(suffix=None, prefix=None, dir=None, text=False):
+        fd = os.open(str(known_path), os.O_RDWR | os.O_CREAT | os.O_TRUNC)
+        descriptors.append((fd, os.fstat(fd)))
+        return fd, str(known_path)
+
+    monkeypatch.setattr(tempfile, "mkstemp", fake_mkstemp)
+
+    yield known_path
+
+    # On Unix an unlinked file can still consume a descriptor.
+    (fd, original), = descriptors
+    try:
+        current = os.fstat(fd)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        # The OS may already have reused the descriptor number for another file.
+        assert not os.path.samestat(original, current)
+
+
+def test_temp_file_is_removed_after_successful_apply(monkeypatch, settings_temp_file, settings_snapshot):
     provider = FakeGitProvider(repo_settings_bytes=b"[pr_reviewer]\nnum_max_findings = 5\n")
     _install_provider(monkeypatch, provider)
     get_settings().set("config.use_repo_settings_file", True)
 
-    known_path = tmp_path / "repo_settings_success.toml"
-
-    def fake_mkstemp(suffix=None, prefix=None, dir=None, text=False):
-        fd = os.open(str(known_path), os.O_RDWR | os.O_CREAT | os.O_TRUNC)
-        return fd, str(known_path)
-
-    monkeypatch.setattr(tempfile, "mkstemp", fake_mkstemp)
-
     apply_repo_settings("https://example.com/owner/repo/pull/1")
 
-    assert not known_path.exists(), "Temp settings file must be removed after successful apply"
+    assert not settings_temp_file.exists()
 
 
-def test_temp_file_is_removed_after_failed_apply(monkeypatch, tmp_path, settings_snapshot):
-    """The temp file must be removed even when the Dynaconf load step raises.
-
-    We use *valid* TOML bytes (so the failure cannot be confused with the
-    silent-swallow malformed-TOML path) and force the failure by replacing
-    the ``Dynaconf`` symbol bound inside ``pr_agent.git_providers.utils``
-    with a stub that raises *after* ``mkstemp`` has been called. We do not
-    patch the external ``dynaconf`` module — only the imported reference
-    that ``apply_repo_settings`` actually uses.
-    """
+def test_temp_file_is_removed_after_failed_apply(monkeypatch, settings_temp_file, settings_snapshot):
+    """The temp file must be removed even when validation raises after parsing."""
     valid_toml = b"[pr_reviewer]\nnum_max_findings = 3\n"
     provider = FakeGitProvider(repo_settings_bytes=valid_toml)
     captured = _install_provider(monkeypatch, provider)
     get_settings().set("config.use_repo_settings_file", True)
-
-    known_path = tmp_path / "repo_settings_failure.toml"
-    mkstemp_calls = {"n": 0}
-
-    def fake_mkstemp(suffix=None, prefix=None, dir=None, text=False):
-        mkstemp_calls["n"] += 1
-        fd = os.open(str(known_path), os.O_RDWR | os.O_CREAT | os.O_TRUNC)
-        return fd, str(known_path)
-
-    monkeypatch.setattr(tempfile, "mkstemp", fake_mkstemp)
 
     def exploding_validate(*args, **kwargs):
         raise RuntimeError("boom")
@@ -569,8 +569,7 @@ def test_temp_file_is_removed_after_failed_apply(monkeypatch, tmp_path, settings
 
     apply_repo_settings("https://example.com/owner/repo/pull/1")
 
-    assert mkstemp_calls["n"] == 1, "mkstemp must have run before the failure"
-    assert not known_path.exists(), "Temp settings file must be removed even after a failed apply"
+    assert not settings_temp_file.exists()
 
     # The local-category configuration error path must have been exercised.
     assert captured["errors"] is not None, "handle_configurations_errors should have been called"
