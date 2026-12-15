@@ -26,6 +26,7 @@
 REPO_OVERRIDABLE_KEYS_BY_HOST_SECTION = {
     "skills": frozenset({"enabled", "max_skills_tokens"}),
     "push_outputs": frozenset(),
+    "repo_evidence": frozenset(),
     "prompt_fragments": frozenset(),
     "bedrock": frozenset(),
     "custom_labels": frozenset(),

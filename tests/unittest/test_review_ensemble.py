@@ -116,18 +116,15 @@ async def test_compatible_route_and_medium_reasoning_at_litellm_boundary(setup_r
 
 
 @pytest.mark.parametrize("evidence", [None, "USER_EVIDENCE {{ untrusted }}"])
-async def test_frozen_inputs_incremental_identity_and_single_publication(setup_review, evidence):
+async def test_frozen_inputs_incremental_identity_and_single_publication(setup_review, evidence, monkeypatch):
     settings, provider = setup_review
-    # Stand in for the optional evidence template without depending on the evidence producer.
-    settings.set("pr_review_prompt.user", "{% if repo_evidence is defined %}{{ repo_evidence }}{% endif %}\n"
-                 + settings.pr_review_prompt.user)
+    settings.set("repo_evidence.enabled", bool(evidence))
+    monkeypatch.setattr(pr_reviewer, "build_repo_evidence", AsyncMock(return_value=evidence))
     command = reviewer(["-i"])
     command.incremental.first_new_commit = Mock(sha="b" * 40)
     command.incremental.commits_range = [command.incremental.first_new_commit]
     provider.incremental = command.incremental
     provider.unreviewed_files_map = {"app.py": True}
-    if evidence:
-        command.vars["repo_evidence"] = evidence
     command.vars["previous_findings"] = "earlier issue"
     completion = command.ai_handler.chat_completion
     completion.side_effect = [(review("A", "B"), "stop"), (review("B", "C"), "stop"),

@@ -163,6 +163,20 @@ See [Configuration options](../usage-guide/configuration_options.md#global-confi
 | `description_issue_regex` | "" | Configure a regex replacing bare #N references, with exactly one capturing group for an ASCII issue number. Leave empty for default matching (up to six digits); fall back with a warning on invalid patterns. Set the custom digit limit in the pattern; use only integer-parseable captures. Keep full URLs and owner/repo#N references. Use TOML literal quotes to preserve backslashes, e.g. description_issue_regex = '(?i)(?:fixes\|closes\|resolves)\s+#(\d+)' |
 
 
+## `[repo_evidence]` {#repo_evidence}
+
+See [Repository evidence](../usage-guide/additional_configurations.md#repository-evidence).
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `enabled` | false | Host-only GitHub source audits for /review; requires litellm.turn_off_message_logging. See [docs](additional_configurations.md). |
+| `repositories` | [] | Host-only list of approved owner/repo names for both primary and related source reads. |
+| `include_related_prs` | false | Host-only: inspect linked PR heads, also subject to sibling repository authorization. |
+| `max_related_prs` | 2 | Host-only maximum number of linked PR heads per review (0-2). |
+| `max_file_bytes` | 200000 | Host-only file size limit for evidence, in bytes (1-200000). |
+| `excluded_globs` | [] | Host-only additional path exclusions for all evidence sources, up to 100 globs of 256 characters each. |
+
+
 ## `[pr_reviewer]` — /review {#pr_reviewer-review}
 
 See [Review](../commands/review.md#configuration-options).
