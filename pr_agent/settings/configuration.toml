@@ -8,6 +8,8 @@ bot_display_name="PR-Agent" # product name shown in user-visible PR comments; ho
 # models
 model="gpt-6.1-sol"
 fallback_models=["gpt-6-luna"]
+ensemble_models = [] # two distinct review models (host-only list or comma-separated names); empty disables. See /review docs.
+ensemble_consolidator_model = "" # host-only model combining both reviews per chunk; empty uses the first member. See /review docs.
 #model_reasoning="gpt-6.1-sol" # unused: it served /improve's self-reflection, and /improve now runs /review
 # Leave model_weak unset with the shipped fallbacks: Luna would retry Luna, not a distinct model.
 #model_weak="gpt-6-luna" # optional, a weaker model to use for some easier tasks
@@ -174,6 +176,9 @@ description_issue_regex = ""
 
 
 [pr_reviewer] # /review #
+# Host-only overrides inherit [config] when absent. An explicit empty list opts /review out.
+# ensemble_models = []
+# ensemble_consolidator_model = ""
 # enable/disable features
 require_score_review=false
 require_tests_review=true
