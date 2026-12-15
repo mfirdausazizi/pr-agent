@@ -292,6 +292,34 @@ async def test_review_freezes_evidence_before_attempts_and_keeps_instructions_se
     assert len(heads[0]) == 2
 
 
+async def test_ensemble_budgets_and_shares_one_evidence_snapshot(reviewer, heads, monkeypatch):
+    models = [*MODELS, "openai/example-consolidator"]
+    settings = get_settings()
+    settings.set("config.fallback_models", [])
+    settings.set("pr_reviewer.ensemble_models", MODELS)
+    settings.set("pr_reviewer.ensemble_consolidator_model", models[-1])
+    prepare = AsyncMock()
+    monkeypatch.setattr(repo_evidence, "prepare_model_token_limits", prepare)
+    reviewer.vars.update(require_tests=False, require_estimate_effort_to_review=False)
+    reviewer.ai_handler.chat_completion = AsyncMock(return_value=(
+        "review:\n  key_issues_to_review: []\n  security_concerns: 'No'", "stop"
+    ))
+
+    await reviewer._run_review()
+
+    assert reviewer._ensemble.consolidated == {0}
+    assert [call.args[1] for call in prepare.await_args_list] == models
+    calls = [call.kwargs for call in reviewer.ai_handler.chat_completion.await_args_list]
+    assert [call["model"] for call in calls] == models
+    assert len(heads[0]) == 2
+    assert calls[0]["user"] == calls[1]["user"]
+    evidence = reviewer._raw_prompt_vars["repo_evidence"]
+    assert "caller other.js" in evidence
+    for call in calls:
+        assert "instruction_only" in call["system"] and "other.js" not in call["system"]
+        assert call["user"].count(evidence) == 1
+
+
 def test_budget_clips_with_partial_marker_and_preserves_diff(reviewer, monkeypatch):
     prompt = get_settings().pr_review_prompt
     pr = reviewer.git_provider.pr

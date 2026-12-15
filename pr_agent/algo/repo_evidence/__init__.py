@@ -83,7 +83,7 @@ def fit_evidence(text, pr, variables, ai_handler, models):
     return text
 
 
-async def build_repo_evidence(provider, files, variables, ai_handler):
+async def build_repo_evidence(provider, files, variables, ai_handler, *, ensemble=None):
     settings = get_settings()
     if not (_as_bool_setting(settings.get("repo_evidence.enabled"))
             and _as_bool_setting(settings.get("litellm.turn_off_message_logging"))):
@@ -91,7 +91,8 @@ async def build_repo_evidence(provider, files, variables, ai_handler):
     try:
         text = await asyncio.to_thread(_collect, provider, files, variables["description"] or "")
         if text:
-            models = tuple(dict.fromkeys(_get_all_models()))
+            attempts = (*ensemble.models, ensemble.consolidator) if ensemble else _get_all_models()
+            models = tuple(dict.fromkeys(attempts))
             for model in models:
                 await prepare_model_token_limits(ai_handler, model)
             return await asyncio.to_thread(fit_evidence, text, provider.pr, variables, ai_handler, models)

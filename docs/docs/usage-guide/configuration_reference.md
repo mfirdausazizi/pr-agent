@@ -33,6 +33,8 @@ See [Configuration options](../usage-guide/configuration_options.md#global-confi
 | --- | --- | --- |
 | `model` | "gpt-6.1-sol" |  |
 | `fallback_models` | ["gpt-6-luna"] |  |
+| `ensemble_models` | [] | two distinct review models (host-only list or comma-separated names); empty disables. See /review docs. |
+| `ensemble_consolidator_model` | "" | host-only model combining both reviews per chunk; empty uses the first member. See /review docs. |
 
 **CLI**
 

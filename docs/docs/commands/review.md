@@ -488,6 +488,32 @@ GitHub lists at most 250 commits of a PR, so a PR with more commits than that is
 notice explaining why.
 :::
 
+### Independent review models
+
+By default `/review` uses the normal single-model and fallback chain. To replace that chain with
+independent reviews, set two distinct names on the host, not in a repository or comment:
+
+```toml
+[config]
+ensemble_models = ["openai/example-first", "openai/example-second"]
+ensemble_consolidator_model = "openai/example-first"
+```
+
+A comma-separated string also works. Host `[pr_reviewer]` overrides the same keys; leave them
+unset to inherit, or set `ensemble_models = []` there to opt out. The consolidator defaults to the
+first member. These settings apply to review aliases, not to other commands. Use model names that
+route independently on the host, not a shared deployment override. Verify the input limit for each
+alias; `max_model_tokens` only caps a known limit.
+
+Both members get the same review inputs, planned once using the smaller available diff budget.
+Each chunk costs up to three predictions before provider retries: two reviews and one consolidation
+against that chunk. Requests that cannot fit in full are not sent. One valid response stands alone;
+if consolidation fails or does not fit, the two reviews are merged deterministically. A chunk with
+no valid review fails. There is no additional fallback chain. The summary reports actual participation
+and warns about incomplete ensembles even when clean reviews are normally suppressed. A degraded
+review cannot grant automatic approval. Findings are filtered, deduplicated and limited to
+`num_max_findings` across the review, not per member.
+
 ### Reviewing a PR that does not fit in one call
 
 :::tip
@@ -498,7 +524,7 @@ until the diff fits, and lists the dropped files in the review coverage footer.
 Setting `enable_large_pr_chunking = true` changes what happens next: the diff is split into up
 to `max_number_of_calls` chunks, each chunk is reviewed on its own, and the answers are merged
 into a single review that says how many chunks it was built from. Files that do not fit even
-after chunking are still listed in the coverage footer. Every chunk is a separate model call,
+after chunking are still listed in the coverage footer. In single-model mode every chunk is a separate model call,
 so a chunked review costs roughly `max_number_of_calls` times a normal one.
 
 While the chunks run, the temporary `Preparing review...` comment is rewritten in place with the
@@ -511,7 +537,7 @@ same chunk count. The comment stays
 temporary and is still removed before the merged review is published. A fallback model restores
 the placeholder before it starts, so the visible count never moves backward.
 
-If a chunk fails or returns malformed output, successful chunks are retained and fallback
+In single-model mode, if a chunk fails or returns malformed output, successful chunks are retained and fallback
 models retry only the pending work. Pending chunks can be split for a smaller model, within
 the call limit; a larger model can also include previously omitted files. Chunks that still
 exceed the model's budget are not sent to it.
