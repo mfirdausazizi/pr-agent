@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 
 from github.Issue import Issue
 from github import AppAuthentication, Auth, Github, GithubException
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from retry.api import retry_call
 from starlette_context import context
 
@@ -960,7 +961,9 @@ class GithubProvider(GitProvider):
                 self.repo_obj.full_name == self.repo:
             return self.repo_obj
         else:
-            self.repo_obj = self.github_client.get_repo(self.repo)
+            self.repo_obj = retry_call(
+                self.github_client.get_repo, fargs=[self.repo], exceptions=RequestsConnectionError, tries=2, logger=None
+            )
             return self.repo_obj
 
     def _get_pr(self):
