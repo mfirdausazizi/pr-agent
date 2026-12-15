@@ -1,0 +1,105 @@
+[config]
+git_provider = "github"
+use_repo_settings_file = false
+publish_output = false
+publish_output_progress = false
+enable_auto_approval = false
+verbosity_level = 0
+model = "openai/claude-opus-5-5"
+fallback_models = ["openai/gpt-6.3-astra"]
+ensemble_models = ["openai/claude-opus-5-5", "openai/gpt-6.3-astra"]
+ensemble_consolidator_model = "openai/claude-opus-5-5"
+reasoning_effort = "medium"
+additional_reasoning_effort_models = ["openai/claude-opus-5-5", "openai/gpt-6.3-astra"]
+max_model_tokens = 32000
+custom_model_max_tokens = 32000
+system_instructions = ""
+repo_context_files = ["AGENTS.md"]
+repo_context_from_default_branch = true
+repo_context_max_lines = 500
+repo_context_expand_imports = false
+repo_context_sibling_repos = ["org/sibling"]
+repo_context_sibling_namespaces = []
+
+[openai]
+api_base = "https://example.invalid/v1"
+
+[litellm]
+turn_off_message_logging = true
+enable_callbacks = false
+success_callback = []
+failure_callback = []
+service_callback = []
+
+[repo_evidence]
+enabled = true
+repositories = ["org/primary", "org/sibling"]
+include_related_prs = true
+max_related_prs = 2
+max_file_bytes = 200000
+excluded_globs = []
+
+[github]
+api_retries = 0
+publish_as_check_run = false
+polling_repositories = []
+
+[github_app]
+handle_pr_actions = ["opened", "reopened", "ready_for_review"]
+feedback_on_draft_pr = false
+pr_commands = ["/describe --pr_description.final_update_message=false", "/review"]
+review_commands = []
+webhook_delivery_deduplication = false
+handle_push_trigger = true
+push_commands = ["/review -i"]
+push_trigger_ignore_bot_commits = true
+push_trigger_ignore_merge_commits = true
+push_trigger_pending_tasks_backlog = true
+push_trigger_pending_tasks_ttl = 300
+
+[pr_reviewer]
+require_all_thresholds_for_incremental_review = false
+minimal_commits_for_incremental_review = 3
+minimal_minutes_for_incremental_review = 30
+num_max_findings = 2
+min_finding_confidence = 0
+publish_output_no_suggestions = true
+publish_review_failure_comment = false
+require_security_review = true
+require_tests_review = false
+require_estimate_effort_to_review = false
+require_can_be_split_review = false
+require_score_review = false
+require_ticket_analysis_review = false
+enable_review_labels_security = false
+enable_review_labels_effort = false
+persistent_comment = true
+inline_key_issues = false
+persistent_finding_state = false
+show_previous_findings_summary = false
+enable_risk_checks = false
+enable_review_coverage_footer = true
+enable_large_pr_chunking = false
+per_commit_review = false
+require_merge_recommendation = false
+publish_merge_recommendation_status = false
+extra_instructions = """
+Report at most two high-confidence merge blockers introduced by this PR.
+P0: security or tenant isolation bypass, data loss or corruption, outage, or irreversible migration failure.
+P1: deterministic correctness, compatibility or reliability regression on a realistic supported path.
+For each finding identify the changed code, concrete trigger, material impact and corrective direction.
+For performance require a changed operation with a concrete production-scale trigger and material impact.
+Omit style, naming, readability, generic maintainability, speculative optimization, optional hardening,
+test-shape preferences and cosmetic refactors. If no P0/P1 is evidenced, return no findings.
+"""
+
+[pr_code_suggestions]
+committable_code_suggestions = false
+extra_instructions = ""
+
+[pr_description]
+publish_labels = false
+
+[push_outputs]
+enable = false
+channels = []
