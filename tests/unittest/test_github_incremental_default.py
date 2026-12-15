@@ -3,6 +3,8 @@ import datetime
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from pr_agent.git_providers.git_provider import IncrementalPR
 from pr_agent.git_providers.github_provider import GithubProvider
 
@@ -97,6 +99,27 @@ def _frozen_now(fixed_aware_utc):
             return fixed_aware_utc.astimezone(tz) if tz is not None else fixed_aware_utc
 
     return patch("pr_agent.commands.pr_reviewer.datetime.datetime", _FrozenDatetime)
+
+
+@pytest.mark.parametrize(("count", "minutes", "expected"), [(2, 29, False), (3, 29, True), (1, 30, True)])
+def test_incremental_review_accepts_either_threshold_at_the_boundary(monkeypatch, count, minutes, expected):
+    from pr_agent.commands.pr_reviewer import PRReviewer
+    from pr_agent.config_loader import get_settings
+
+    settings = get_settings().pr_reviewer
+    monkeypatch.setitem(settings, "minimal_commits_for_incremental_review", 3)
+    monkeypatch.setitem(settings, "minimal_minutes_for_incremental_review", 30)
+    monkeypatch.setitem(settings, "require_all_thresholds_for_incremental_review", False)
+    now = datetime.datetime(2026, 9, 10, 13, 0, tzinfo=datetime.UTC)
+    reviewer = PRReviewer.__new__(PRReviewer)
+    reviewer.git_provider = MagicMock(spec=["get_incremental_commits"])
+    reviewer.pr_url = "https://github.com/test/repo/pull/1"
+    reviewer.incremental = IncrementalPR(True)
+    reviewer.incremental.commits_range = list(range(count))
+    reviewer.incremental.last_seen_commit = MagicMock()
+    reviewer.incremental.last_seen_commit.commit.author.date = now - datetime.timedelta(minutes=minutes)
+    with _frozen_now(now):
+        assert reviewer._can_run_incremental_review() is expected
 
 
 def test_incremental_review_runs_when_commit_is_older_than_utc_threshold():
