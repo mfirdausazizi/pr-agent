@@ -39,6 +39,24 @@ def resolve_ensemble_config(section: str) -> "ReviewEnsemble | None":
     return ReviewEnsemble((first, second), first)
 
 
+def _member_finding(issue: dict, candidates: list[dict]) -> dict:
+    if issue in candidates:
+        return issue
+
+    def identity(finding):
+        # YAML literal prose (|) keeps one final newline that |- and plain scalars omit.
+        result = finding.copy()
+        for key in ("issue_header", "issue_content"):
+            result[key] = result[key].removesuffix("\n")
+        return result
+
+    selected = identity(issue)
+    for candidate in candidates:
+        if identity(candidate) == selected:
+            return candidate
+    raise FallbackEligibleError("Consolidation changed finding identity")
+
+
 @dataclass
 class ReviewEnsemble:
     models: tuple[str, str]
@@ -144,8 +162,11 @@ class ReviewEnsemble:
                 raise FallbackEligibleError("Review template omitted the consolidation inputs")
             raw, data = await complete(attempt, *prompts)
             candidates = [issue for review in reviews for issue in review["review"]["key_issues_to_review"]]
-            if any(issue not in candidates for issue in data["review"]["key_issues_to_review"]):
-                raise FallbackEligibleError("Consolidation changed finding identity")
+            issues = data["review"]["key_issues_to_review"]
+            matched = [_member_finding(issue, candidates) for issue in issues]
+            if matched != issues:
+                data["review"]["key_issues_to_review"] = matched
+                raw = yaml.safe_dump(data, sort_keys=False, allow_unicode=True)
         except Exception as error:
             get_logger().warning(f"Ensemble consolidation failed on chunk {index + 1}: {type(error).__name__}")
             merged = merge_review_chunks(reviews, related_tickets=variables.get("related_tickets"))
