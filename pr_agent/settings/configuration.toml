@@ -173,6 +173,15 @@ branch_issue_regex = ""
 description_issue_regex = ""
 
 
+[repo_evidence]
+enabled = false # Host-only GitHub source audits for /review; requires litellm.turn_off_message_logging. See [docs](additional_configurations.md).
+repositories = [] # Host-only list of approved owner/repo names for both primary and related source reads.
+include_related_prs = false # Host-only: inspect linked PR heads, also subject to sibling repository authorization.
+max_related_prs = 2 # Host-only maximum number of linked PR heads per review (0-2).
+max_file_bytes = 200000 # Host-only file size limit for evidence, in bytes (1-200000).
+excluded_globs = [] # Host-only additional path exclusions for all evidence sources, up to 100 globs of 256 characters each.
+
+
 [pr_reviewer] # /review #
 # enable/disable features
 require_score_review=false

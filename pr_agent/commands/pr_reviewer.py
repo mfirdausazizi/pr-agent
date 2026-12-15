@@ -70,6 +70,8 @@ from pr_agent.algo.pr_processing import (
 )
 from pr_agent.algo.prompt_fragments import render_diff_hunk_format
 from pr_agent.algo.repo_context import build_repo_context
+from pr_agent.algo.repo_evidence import build_repo_evidence
+from pr_agent.algo.repo_evidence.changes import validate_anchors
 from pr_agent.algo.review_finding_state import (
     append_review_state,
     normalize_findings,
@@ -445,6 +447,7 @@ class PRReviewer:
             "artifact_context": get_artifact_context("pr_reviewer"),
             "skills_context": get_skills_context(),
             "repo_context": build_repo_context(self.git_provider),
+            "repo_evidence": "",
             "previous_findings": previous_findings,
             "commit_messages_str": (
                 "" if self._deferred_commit_messages else self.git_provider.get_commit_messages()
@@ -854,6 +857,7 @@ class PRReviewer:
         self._merge_recommendation_status = None
         self._approval_model_fields = (None, None)
         self._approval_unread_file_count = 0
+        self._dropped_evidence_findings = False
         self._review_done = self._review_degraded = self._review_labels_degraded = (
             self._review_output_touched
         ) = self._review_published = False
@@ -924,6 +928,13 @@ class PRReviewer:
             unconfirmed_empty_diff = not diff_files and getattr(self.git_provider, "diff_files", diff_files) is None
             if diff_files is None or unconfirmed_empty_diff or (diff_files and filter_bad_extensions(diff_files)):
                 await extract_and_cache_pr_tickets(self.git_provider, self.vars)
+            if (self._review_commit is None and diff_files
+                    and _as_bool_setting(get_settings().get("repo_evidence.enabled", False))):
+                self.vars["repo_evidence"] = await build_repo_evidence(
+                    self.git_provider, diff_files, self.vars, self.ai_handler,
+                )
+            elif self.vars.get("repo_evidence"):
+                self.vars["repo_evidence"] = ""
             # Do not retain uncached providers' prefetched contents during prediction.
             del diff_files
             self._raw_prompt_vars = copy.deepcopy(self.vars)
@@ -1503,6 +1514,7 @@ class PRReviewer:
             and current_findings is not None
             # a dropped finding is not an absent one, so this run cannot resolve anything
             and not dropped_findings
+            and not getattr(self, "_dropped_evidence_findings", False)
             # neither is a finding suppressed by min_finding_confidence
             and not self.low_confidence_filtered_count
             and (
@@ -2103,6 +2115,11 @@ class PRReviewer:
         if self.prediction_data is None:
             self._validate_review_schema(data)
             self._filter_low_confidence_findings(data)
+        if (getattr(self, "vars", {}).get("repo_evidence") and isinstance(data, dict)
+                and isinstance(data.get("review"), dict)):
+            self._dropped_evidence_findings = validate_anchors(
+                data["review"], self.git_provider.get_diff_files(), self.review_all_issues,
+            )
         if isinstance(data, dict) and isinstance(data.get("review"), dict) and "failure_modes" in data["review"]:
             data["review"]["failure_modes"] = parse_failure_modes(data["review"]["failure_modes"])
         if isinstance(data, dict) and isinstance(data.get("review"), dict) and "artifact_findings" in data["review"]:
@@ -2888,7 +2905,8 @@ class PRReviewer:
             + getattr(self, "_approval_unread_file_count", 0),
             failed_chunk_count=getattr(self, "review_failed_chunk_count", 0),
             partial_review_error=partial_review_error,
-            state_blocked=getattr(self, "_review_state_blocked", False),
+            state_blocked=(getattr(self, "_review_state_blocked", False)
+                           or getattr(self, "_dropped_evidence_findings", False)),
         )
         bot_display_name = get_bot_display_name()
         if allowed:

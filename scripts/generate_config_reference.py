@@ -82,6 +82,7 @@ SECTION_DOCS = {
         "Configuration options",
         "../usage-guide/configuration_options.md#global-configuration-file",
     ),
+    "repo_evidence": ("Repository evidence", "../usage-guide/additional_configurations.md#repository-evidence"),
     "pr_reviewer": ("Review", "../commands/review.md#configuration-options"),
     "pr_description": ("Describe", "../commands/describe.md#configuration-options"),
     "pr_questions": ("Ask", "../commands/ask.md#configuration-options"),

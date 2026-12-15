@@ -686,6 +686,46 @@ Sibling files always come from their default branch and share `repo_context_max_
 files. Private and internal repositories also require requester access. Comment arguments cannot
 override `repo_context_files` at all; a repository's `.pr_agent.toml` may still set it.
 
+## Repository evidence
+
+GitHub.com PR reviews can optionally scan tracked source at the reviewed head. This is separate from
+repository instructions: the reviewer receives lexical reference counts, second-argument shapes and
+sampled callers, importers and tests as **untrusted user data**, not rules. This does not run tests or
+resolve dynamic calls. Only the primary diff can supply finding locations. Per-commit reviews skip evidence.
+
+Configure on the host, not in a repository or comment. Only allow repositories whose source may be sent
+to the configured models and disclosed to readers of every other approved PR. The sibling list also
+authorizes other [sibling reads](#context-from-sibling-repositories). Keep message logging disabled.
+
+```toml
+[litellm]
+turn_off_message_logging = true
+
+[config]
+repo_context_sibling_repos = ["example/client"]
+
+[repo_evidence]
+enabled = true
+repositories = ["example/server", "example/client"]
+include_related_prs = true
+max_related_prs = 2
+excluded_globs = ["fixtures/*"]
+```
+
+A description link like `example/client#42` or `https://github.com/example/client/pull/42` selects
+`refs/pull/42/head`, never the default branch. Up to two distinct approved links are considered in order,
+excluding the current PR. The usual sibling namespace and requester access checks still apply.
+A failed primary read leaves the original prompt intact; a missing related head makes the scan partial.
+
+Git must be on the system default path with direct HTTPS access and system CA roots. Fetches do not
+inherit proxy, custom CA or user Git settings. Temporary bare repositories are removed before prediction.
+Only regular files are scanned, subject to
+ignore rules, common secret and build exclusions, and `max_file_bytes` (at most 200000). Set additional
+exclusions for sensitive paths. Per head the scan is limited to 12000 entries, 32 MiB of blob content,
+50000 occurrences and a 30-second Git/scan budget. These are not download size limits. Evidence is
+bounded to 2000 tokens or 15% of the context window, leaving at least 4000 tokens for the diff after
+output reserves; if it cannot fit, the review proceeds without it.
+
 ## Ignoring automatic commands in PRs
 
 PR-Agent allows you to automatically ignore certain PRs based on various criteria:
