@@ -22,7 +22,8 @@ image=$(docker image inspect pra3-test:e34269a5 --format '{{.Id}}')
 
 run_arm() {
     local arm=$1 sha=$2 profile=$3
-    local files=(--add-file=tests/replay/pra8.py --add-file=tests/unittest/test_pra8_replay.py)
+    local files=(--add-file=tests/replay/pra8.py --add-file=tests/replay/shadow_runner.py
+                 --add-file=tests/unittest/test_pra8_replay.py)
     if [[ -n $profile ]]; then
         files+=(--add-file=tests/replay/profiles/validate.py --add-file="$profile")
     fi
@@ -34,7 +35,7 @@ run_arm() {
             -e TIKTOKEN_CACHE_DIR=/app/.venv/lib/python3.14/site-packages/litellm/litellm_core_utils/tokenizers \
             "$image" sh -ec 'tar -xf -
                 mkdir -p tests/replay/profiles tests/unittest
-                cp pra8.py tests/replay/; cp test_pra8_replay.py tests/unittest/
+                cp pra8.py shadow_runner.py tests/replay/; cp test_pra8_replay.py tests/unittest/
                 if [ -n "$PRA8_PROFILE" ]; then cp validate.py tests/replay/profiles/; fi
                 timeout 90 python - <<"PY"
 import os, sys, types, pytest

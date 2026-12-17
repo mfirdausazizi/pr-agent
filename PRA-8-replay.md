@@ -21,8 +21,8 @@ The runner logs the selected candidate object and pinned fork. It never uses uns
 remote refs. The override must be an existing local tree, not a commit, branch or abbreviated hash. Harness and
 profile files come from the working directory, **not** the selected product tree; record their hashes separately.
 
-[Runner](tests/replay/run.sh) streams pinned `pr_agent/` plus the current [fixture](tests/replay/pra8.py) and
-[tests](tests/unittest/test_pra8_replay.py) to separate, disposable `--network none` containers. No mounts or pulls.
+[Runner](tests/replay/run.sh) streams pinned `pr_agent/` plus the current [fixture](tests/replay/pra8.py),
+[shared runner](tests/replay/shadow_runner.py) and [tests](tests/unittest/test_pra8_replay.py) to separate, disposable `--network none` containers. No mounts or pulls.
 It uses the pre-synced `pra3-test:e34269a5` image (ID `sha256:e23a44069b82e284ff03f6d815cf9507a446c68370a38b202cefa262ddd40feb`),
 not its source tree. Python 3.14.10; bundled tokenizer cache. The fork's unused `retry.api.retry_call` import is a
 fail-on-use mock. This shared test environment is **not** the fork's dependency set or a serving image.
