@@ -8,9 +8,6 @@ from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace as NS
 
-from pr_agent.algo.types import FilePatchInfo
-from pr_agent.git_providers.github_provider import GithubProvider
-
 PRIMARY, SIBLING = "org/primary", "org/sibling"
 URL = f"https://github.com/{PRIMARY}/pull/7"
 BOT = "historical-agent[bot]"
@@ -62,6 +59,10 @@ class Provider:
     publish_structured_review = None
 
     def __init__(self, event, baseline, reject):
+        # Snapshot generation on the host must not load either engine or its settings.
+        from pr_agent.algo.types import FilePatchInfo
+        from pr_agent.git_providers.github_provider import GithubProvider
+
         def timestamp(value):
             at = dt.datetime.fromisoformat(value)
             if at > dt.datetime.fromisoformat(event["event"]):
