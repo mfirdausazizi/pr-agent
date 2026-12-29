@@ -90,6 +90,40 @@ def test_skip_unapproved_delivery(app, change):
     assert not rows(app.store)
 
 
+def test_expanded_cohort_preserves_previous_slots_and_expiry(tmp_path, monkeypatch):
+    path = tmp_path / "existing.db"
+    key = os.urandom(32)
+    monkeypatch.delenv("CAPTURE_LIMIT", raising=False)
+    store = receiver.Store(path, key)
+
+    def admit(n):
+        return store.admit(receiver.project(delivery(n), REPOS, 7, str(uuid.uuid4()), NOW))
+
+    for n in range(1, 6):
+        assert admit(n)
+        fetch = Mock(return_value={}) if n <= 2 else Mock(side_effect=RuntimeError())
+        assert store.process_one(fetch, NOW)
+    assert not admit(6)
+    original = rows(store)
+    monkeypatch.setenv("CAPTURE_LIMIT", "10")
+    store = receiver.Store(path, key)
+    assert not admit(1)
+    with ThreadPoolExecutor(8) as pool:
+        assert sum(pool.map(admit, range(6, 14))) == 5
+    assert set(original) <= set(rows(store))
+    store = receiver.Store(path, key)
+    assert len(rows(store)) == 10 and not admit(14)
+    store.purge(NOW + receiver.RETENTION)
+    assert not admit(15)
+
+
+@pytest.mark.parametrize("limit", ["0", "11", "invalid"])
+def test_invalid_capture_limit_fails_closed(tmp_path, monkeypatch, limit):
+    monkeypatch.setenv("CAPTURE_LIMIT", limit)
+    with pytest.raises(ValueError, match="capture limit"):
+        receiver.Store(tmp_path / "invalid.db", os.urandom(32))
+
+
 def test_concurrent_cap_restart_and_expiry(tmp_path):
     path = tmp_path / "cap.db"
     key = os.urandom(32)

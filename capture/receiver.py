@@ -17,7 +17,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from capture.snapshot import Rejected, collect
 
-LIMIT = 5
 RETENTION = 7 * 86400
 BODY_LIMIT = 1024 * 1024
 
@@ -59,6 +58,10 @@ class Store:
     """Serialize admission, including pending/failed cases. Expiry never refills a slot."""
 
     def __init__(self, path, key):
+        limit = os.getenv("CAPTURE_LIMIT", "5")
+        if limit not in ("5", "10"):
+            raise ValueError("invalid capture limit")
+        self.limit = int(limit)
         self.path = path
         self.cipher = AESGCM(key)
         self.index_key = hmac.digest(key, b"capture index", "sha256")
@@ -91,7 +94,7 @@ class Store:
             previous = db.execute("SELECT pr FROM samples WHERE delivery=?", (delivery,)).fetchone()
             if previous and previous[0] != pr:
                 raise ValueError("conflicting delivery")
-            if db.execute("SELECT count(*) FROM samples").fetchone()[0] >= LIMIT:
+            if db.execute("SELECT count(*) FROM samples").fetchone()[0] >= self.limit:
                 return False
             sealed = self.seal(event, pr, expires, "pending")
             return db.execute("INSERT OR IGNORE INTO samples VALUES (?,?,?,?,?)",
