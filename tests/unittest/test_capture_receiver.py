@@ -8,6 +8,10 @@ import sqlite3
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from http.client import HTTPResponse
+from io import BytesIO
+from socket import EAI_AGAIN, gaierror
+from ssl import SSLCertVerificationError
 from unittest.mock import Mock
 
 import httpx
@@ -117,7 +121,7 @@ def test_provider_failure_is_terminal_not_a_clean_capture(app, capsys):
     assert app.accept(*message, NOW + 600) == 503
     assert app.accept(*message, NOW) == 202
     assert app.store.process_one(app.fetch, NOW)
-    assert rows(app.store)[0][3:] == ("failed", None)
+    assert rows(app.store)[0][3:] == ("failed:internal", None)
     assert not app.store.process_one(app.fetch, NOW)
     assert app.accept(*message, NOW) == 204
     assert "synthetic" not in str(capsys.readouterr())
@@ -161,7 +165,7 @@ async def test_before_cutoff_reservation_is_processed_after_close(app, monkeypat
             if rows(app.store)[0][3] != "pending":
                 break
             await asyncio.sleep(0.01)
-        assert rows(app.store)[0][3] == "failed"
+        assert rows(app.store)[0][3] == "failed:internal"
     finally:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -188,7 +192,7 @@ def test_grant_must_match_read_only_scope(monkeypatch, mismatch):
         snapshot.collect(REPOS, 7, 8, b"")({})
     request.assert_called_once()
     assert request.call_args.args[2] == {"repository_ids": [1, 2, 3],
-                                        "permissions": {"contents": "read", "pull_requests": "read"}}
+                                         "permissions": {"contents": "read", "pull_requests": "read"}}
 
 
 def fixture():
@@ -196,14 +200,169 @@ def fixture():
         return {"pageInfo": {"hasNextPage": False}, "nodes": list(items)}
 
     pr = {"baseRefOid": BASE, "headRefOid": HEAD, "state": "OPEN", "isDraft": False, "updatedAt": TIME,
-          "changedFiles": 1, "files": page({"path": "item.js", "additions": 1, "deletions": 1}),
+          "changedFiles": 1, "files": page({"path": "item.js", "changeType": "MODIFIED",
+                                            "additions": 1, "deletions": 1}),
           "comments": page(), "commits": page({"commit": {"oid": HEAD}})}
     comparison = {"base_commit": {"sha": BASE}, "merge_base_commit": {"sha": BASE}, "total_commits": 1,
                   "commits": [{"sha": HEAD}], "files": [{"filename": "item.js", "status": "modified",
-                                                       "patch": "@@ -1 +1 @@\n-old\n+new"}]}
+                                                         "patch": "@@ -1 +1 @@\n-old\n+new"}]}
     sibling = {"head": {"repo": {"id": 2}, "sha": "c" * 40}, "base": {"repo": {"id": 2}}, "updated_at": TIME}
     graph = {"data": {"repository": {"databaseId": 1, "pullRequest": pr}}}
     return pr, comparison, sibling, Mock(side_effect=[graph, comparison, sibling])
+
+
+def test_mixed_files_are_partial_and_expire_without_refilling(app):
+    pr, comparison, _, api = fixture()
+    pr["changedFiles"] = 2
+    pr["files"]["nodes"].append({"path": "settings.json", "changeType": "ADDED", "additions": 1, "deletions": 0})
+    comparison["files"].append({"filename": "settings.json", "status": "added", "patch": "+excluded-value"})
+    assert app.accept(*signed(app.secret, delivery()), NOW) == 202
+    assert app.store.process_one(lambda event: snapshot.snapshot(event, REPOS, api), NOW)
+    (pr_id, _, expiry, state, blob), = rows(app.store)
+    assert state == "partial"
+    clear = app.store.cipher.decrypt(blob[:12], blob[12:], pr_id + f"{expiry}:partial".encode())
+    assert b"excluded-value" not in clear and b"settings.json" not in clear
+    assert json.loads(clear)["coverage"] == {"total": 2, "omitted": 1}
+    assert set(json.loads(clear)["patches"]) == {"item.js"}
+    app.store.purge(expiry)
+    assert rows(app.store)[0][1:] == (None, None, "expired", None)
+
+
+@pytest.mark.parametrize(("path", "code"), [("tests/test_secret.py", "restricted_path"),
+                                            (".hidden/item.json", "restricted_path"),
+                                            ("settings.json", "unsupported_only")])
+def test_path_rejection_is_coded_before_compare(app, path, code):
+    pr, _, _, api = fixture()
+    pr["files"]["nodes"][0]["path"] = path
+    assert app.accept(*signed(app.secret, delivery()), NOW) == 202
+    assert app.store.process_one(lambda event: snapshot.snapshot(event, REPOS, api), NOW)
+    assert rows(app.store)[0][3:] == ("failed:" + code, None)
+    assert api.call_count == 1
+    app.store.purge(NOW + receiver.RETENTION)
+    assert rows(app.store)[0][3] == "expired"
+
+
+@pytest.mark.parametrize(("path", "kind"), [("private.pem", "ADDED"), ("tests/test_secret.py", "MODIFIED"),
+                                            ("public.json", "RENAMED"), (".env", "ADDED"),
+                                            ("keys/id_rsa", "MODIFIED"), ("id_ed25519", "ADDED"),
+                                            ("client.ppk", "ADDED")])
+def test_mixed_restricted_files_stop_before_compare(path, kind):
+    pr, _, _, api = fixture()
+    pr["changedFiles"] = 2
+    pr["files"]["nodes"].append({"path": path, "changeType": kind, "additions": 1, "deletions": 0})
+    with pytest.raises(ValueError, match="restricted_path|change_type"):
+        snapshot.snapshot(receiver.project(delivery(), REPOS, 7, "id", NOW), REPOS, api)
+    assert api.call_count == 1
+
+
+def test_signed_event_tolerates_small_clock_skew():
+    event = receiver.project(delivery(), REPOS, 7, "id", NOW - 1)
+    _, _, sibling, api = fixture()
+    sibling["updated_at"] = "2024-12-31T23:59:58Z"
+    assert snapshot.snapshot(event, REPOS, api)["updated"] == TIME
+
+
+def test_later_bot_comment_does_not_change_event_inputs():
+    payload = delivery()
+    payload["pull_request"]["comments"] = 1
+    event = receiver.project(payload, REPOS, 7, "id", NOW + 3)
+    pr, _, _, api = fixture()
+    pr["updatedAt"] = "2025-01-01T00:00:05Z"
+    original = {"createdAt": TIME, "updatedAt": TIME, "body": "original"}
+    later = {"createdAt": "2025-01-01T00:00:02Z", "updatedAt": pr["updatedAt"], "body": "late"}
+    pr["comments"]["nodes"] = [original, later]
+    result = snapshot.snapshot(event, REPOS, api)
+    assert result["comments"] == [original] and result["updated"] == TIME
+    assert result["description"] == payload["pull_request"]["body"]
+
+
+@pytest.mark.parametrize("case", ["edited", "deleted", "base", "head", "closed", "draft", "stale", "missing_count"])
+def test_metadata_tolerance_never_accepts_changed_inputs(case):
+    payload = delivery()
+    if case != "missing_count":
+        payload["pull_request"]["comments"] = int(case in ("edited", "deleted"))
+    event = receiver.project(payload, REPOS, 7, "id", NOW + 3)
+    pr, _, _, api = fixture()
+    pr["updatedAt"] = "2025-01-01T00:00:05Z"
+    if case == "edited":
+        pr["comments"]["nodes"] = [{"createdAt": TIME, "updatedAt": "2025-01-01T00:00:01Z"}]
+    elif case in ("base", "head"):
+        pr[case + "RefOid"] = "d" * 40
+    elif case == "closed":
+        pr["state"] = "CLOSED"
+    elif case == "draft":
+        pr["isDraft"] = True
+    elif case == "stale":
+        pr["updatedAt"] = "2024-12-31T23:59:59Z"
+    with pytest.raises(ValueError):
+        snapshot.snapshot(event, REPOS, api)
+    assert api.call_count == 1
+
+
+@pytest.mark.parametrize(("first", "retry"), [(502, True), (503, True), (504, True), (403, False), (429, False)])
+def test_github_retry_is_bounded_and_closes_connections(monkeypatch, first, retry):
+    connection = Mock()
+    responses = [Mock(status=status, length=0, read=Mock(return_value=b'{}'), getheader=Mock(return_value=None))
+                 for status in (first, 200)]
+    connection.return_value.getresponse.side_effect = responses
+    monkeypatch.setattr(snapshot, "HTTPSConnection", connection)
+    monkeypatch.setattr(snapshot.time, "sleep", Mock())
+    if retry:
+        assert snapshot.request("/graphql", "synthetic", {"query": "query {}"}) == {}
+    else:
+        with pytest.raises(ValueError):
+            snapshot.request("/graphql", "synthetic", {})
+    assert connection.call_count == connection.return_value.close.call_count == (2 if retry else 1)
+
+
+@pytest.mark.parametrize("first", ["dns", "short_read"])
+def test_transient_transport_error_recovers_once(monkeypatch, first):
+    def response(body):
+        stream = BytesIO(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n" + body)
+        result = HTTPResponse(Mock(makefile=Mock(return_value=stream)))
+        result.begin()
+        return result
+
+    connection = Mock()
+    failure = gaierror(EAI_AGAIN, "temporary") if first == "dns" else response(b"{}")
+    connection.return_value.getresponse.side_effect = [failure, response(b"[42]")]
+    monkeypatch.setattr(snapshot, "HTTPSConnection", connection)
+    monkeypatch.setattr(snapshot.time, "sleep", Mock())
+    assert snapshot.request("/repos/test", "synthetic") == [42]
+    assert connection.return_value.close.call_count == 2
+
+
+@pytest.mark.parametrize(("path", "backoff"), [("/app/installations/7/access_tokens", None), ("/graphql", "30")])
+def test_no_replay_of_token_or_retry_after(monkeypatch, path, backoff):
+    connection = Mock()
+    connection.return_value.getresponse.return_value = Mock(status=503, getheader=Mock(return_value=backoff))
+    monkeypatch.setattr(snapshot, "HTTPSConnection", connection)
+    with pytest.raises(ValueError):
+        snapshot.request(path, "synthetic", {})
+    assert connection.call_count == 1
+
+
+def test_certificate_failure_is_terminal(monkeypatch):
+    connection = Mock()
+    connection.return_value.request.side_effect = SSLCertVerificationError("private provider details")
+    monkeypatch.setattr(snapshot, "HTTPSConnection", connection)
+    with pytest.raises(snapshot.Rejected, match="^tls_certificate$"):
+        snapshot.request("/repos/test", "synthetic")
+    assert connection.call_count == connection.return_value.close.call_count == 1
+
+
+def test_exhausted_timeout_is_sanitized_and_does_not_repeat_delivery(app, monkeypatch):
+    connection = Mock()
+    connection.return_value.getresponse.side_effect = TimeoutError("private provider details")
+    monkeypatch.setattr(snapshot, "HTTPSConnection", connection)
+    monkeypatch.setattr(snapshot.time, "sleep", Mock())
+    message = signed(app.secret, delivery())
+    assert app.accept(*message, NOW) == 202
+    assert app.store.process_one(lambda _: snapshot.request("/repos/test", "synthetic"), NOW)
+    assert connection.call_count == 2
+    assert rows(app.store)[0][3:] == ("failed:timeout", None)
+    assert app.accept(*message, NOW) == 204
+    assert not app.store.process_one(app.fetch, NOW)
 
 
 def test_snapshot_uses_event_revisions_and_minimizes_data():
@@ -212,6 +371,7 @@ def test_snapshot_uses_event_revisions_and_minimizes_data():
     result = snapshot.snapshot(event, REPOS, api)
     assert result["related"] == {"org/two#8": "c" * 40}
     assert set(result["patches"]) == {"item.js"} and "user" not in result
+    assert result["coverage"] == {"total": 1, "omitted": 0}
     assert [c.args[0] for c in api.call_args_list] == [
         "/graphql", f"/repos/org/one/compare/{BASE}...{HEAD}", "/repos/org/two/pulls/8",
     ]

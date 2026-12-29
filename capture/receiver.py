@@ -15,7 +15,7 @@ from pathlib import Path
 import uvicorn
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from capture.snapshot import collect
+from capture.snapshot import Rejected, collect
 
 LIMIT = 5
 RETENTION = 7 * 86400
@@ -46,7 +46,11 @@ def project(payload, repos, installation, delivery, now):
             return None
     if abs(now - event_time(pr["updated_at"])) > 600:
         return None
+    count = pr.get("comments")
+    if count is not None and (type(count) is not int or count < 0):
+        raise ValueError("invalid comment count")
     return {"delivery": delivery, "received": now, "updated": pr["updated_at"], "action": action,
+            "comment_count": count,
             "repository": name, "number": number, "base": pr["base"]["sha"], "head": pr["head"]["sha"],
             "title": pr["title"], "description": pr["body"] or ""}
 
@@ -109,11 +113,13 @@ class Store:
         try:
             event = json.loads(self.cipher.decrypt(sealed[:12], sealed[12:], pr + f"{expires}:pending".encode()))
             snapshot = fetch(event)
-            result = self.seal(snapshot, pr, expires, "complete")
-            state = "complete"
+            state = "partial" if snapshot.get("coverage", {}).get("omitted") else "complete"
+            result = self.seal(snapshot, pr, expires, state)
+        except Rejected as exc:
+            result, state = None, f"failed:{exc.code}"
         except Exception:
             # Provider exceptions may include private inputs. Never log or persist them.
-            result, state = None, "failed"
+            result, state = None, "failed:internal"
         with self.connect() as db, db:
             db.execute("UPDATE samples SET state=?,sealed=? WHERE pr=? AND state='pending'", (state, result, pr))
         return True
